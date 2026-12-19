@@ -7,6 +7,7 @@
 //   ACTION=revoke-admin WALLET=0x...           npx hardhat run scripts/admin-tools.js --network sepolia
 //   ACTION=demo-windows MINUTES=5              npx hardhat run scripts/admin-tools.js --network sepolia
 //   ACTION=default-windows                     npx hardhat run scripts/admin-tools.js --network sepolia
+//   ACTION=set-operator-delay SECONDS=86400    npx hardhat run scripts/admin-tools.js --network sepolia
 //   ACTION=mint WALLET=0x... AMOUNT=50000      npx hardhat run scripts/admin-tools.js --network sepolia
 //
 // Catatan: timer buyer (3 hari), retur, dan refund diatur di BACKEND (appsettings "Blockchain:*Minutes").
@@ -55,6 +56,12 @@ async function main() {
       await (await escrow.setWindows(3 * DAY, 30 * DAY)).wait();
       console.log("Batas seller kirim 3 hari, klaim darurat seller 30 hari");
       break;
+    case "set-operator-delay": {
+      const s = BigInt(process.env.SECONDS || 0);
+      await (await escrow.setOperatorDelay(s)).wait();
+      console.log(`operatorShippedDelay diatur ke ${s} detik (${Number(s) / 3600} jam)`);
+      break;
+    }
     case "mint": {
       const amount = ethers.parseUnits(process.env.AMOUNT || "10000", 6);
       await (await token.mint(process.env.WALLET, amount)).wait();
@@ -70,6 +77,7 @@ async function main() {
         operatorHasRole: deployment.operator ? await escrow.hasRole(OPERATOR_ROLE, deployment.operator) : false,
         sellerShipWindow: fmt(await escrow.sellerShipWindow()),
         sellerClaimWindow: fmt(await escrow.sellerClaimWindow()),
+        operatorShippedDelay: fmt(await escrow.operatorShippedDelay()),
         gasFeeFor1Item: ethers.formatUnits(await escrow.quoteGasFee(1), 6) + " mUSDT",
         gasFeeFor5Items: ethers.formatUnits(await escrow.quoteGasFee(5), 6) + " mUSDT",
         paused: await escrow.paused(),

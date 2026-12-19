@@ -9,8 +9,15 @@ const oid = (s) => ethers.keccak256(ethers.toUtf8Bytes(s));
 
 const Status = { None: 0, Funded: 1, Shipped: 2, Completed: 3, Refunded: 4, Cancelled: 5 };
 
-// default gas params (lihat scripts/config.js)
-const GAS = { base: 135_000n, perItem: 5_500n, priceWei: 2_000_000_000n, musdtPerEth: 3_000n * 10n ** 6n };
+const { GAS_DEFAULTS } = require("../scripts/config");
+
+// default gas params (diambil langsung dari scripts/config.js)
+const GAS = {
+  base: GAS_DEFAULTS.baseGasUnits,
+  perItem: GAS_DEFAULTS.perItemGasUnits,
+  priceWei: GAS_DEFAULTS.gasPriceRefWei,
+  musdtPerEth: GAS_DEFAULTS.musdtPerEth,
+};
 
 const ITEMS = [
   { name: "Semen Gresik 50kg", qty: 100n, unitPrice: U(65) },
@@ -362,6 +369,192 @@ describe("ChainShopEscrow", function () {
       expect(await escrow.sellerShipWindow()).to.equal(300);
       expect(await escrow.isOperatorOrAdmin(admin.address)).to.equal(true);
       expect(await escrow.isOperatorOrAdmin(other.address)).to.equal(false);
+    });
+  });
+
+  describe("security & ABI parity (v3.1)", function () {
+    it("constructor menolak token EOA dan tidak auto-grant deployer jika admin berbeda", async function () {
+      const [deployer, admin, operator, eoa] = await ethers.getSigners();
+      const token = await ethers.deployContract("MockUSDT");
+      const Factory = await ethers.getContractFactory("ChainShopEscrow");
+
+      // token berupa EOA (code.length == 0) wajib ditolak
+      await expect(
+        Factory.deploy(eoa.address, admin.address, operator.address, GAS.base, GAS.perItem, GAS.priceWei, GAS.musdtPerEth),
+      ).to.be.revertedWithCustomError(Factory, "InvalidInput");
+
+      // deployer != admin -> deployer TIDAK boleh punya DEFAULT_ADMIN_ROLE maupun ADMIN_ROLE
+      const escrow = await Factory.connect(deployer).deploy(
+        await token.getAddress(),
+        admin.address,
+        operator.address,
+        GAS.base,
+        GAS.perItem,
+        GAS.priceWei,
+        GAS.musdtPerEth,
+      );
+      const DEFAULT_ADMIN_ROLE = await escrow.DEFAULT_ADMIN_ROLE();
+      const ADMIN_ROLE = await escrow.ADMIN_ROLE();
+      const OPERATOR_ROLE = await escrow.OPERATOR_ROLE();
+
+      expect(await escrow.hasRole(DEFAULT_ADMIN_ROLE, admin.address)).to.equal(true);
+      expect(await escrow.hasRole(ADMIN_ROLE, admin.address)).to.equal(true);
+      expect(await escrow.hasRole(OPERATOR_ROLE, operator.address)).to.equal(true);
+      expect(await escrow.hasRole(DEFAULT_ADMIN_ROLE, deployer.address)).to.equal(false);
+      expect(await escrow.hasRole(ADMIN_ROLE, deployer.address)).to.equal(false);
+    });
+
+    it("setGasParams menolak nilai 0 atau melebihi sanity caps (MAX_*)", async function () {
+      const { escrow, admin } = await loadFixture(deployFixture);
+      const maxBase = await escrow.MAX_BASE_GAS_UNITS();
+      const maxPerItem = await escrow.MAX_PER_ITEM_GAS_UNITS();
+      const maxPrice = await escrow.MAX_GAS_PRICE_REF_WEI();
+      const maxRate = await escrow.MAX_MUSDT_PER_ETH();
+
+      await expect(
+        escrow.connect(admin).setGasParams(maxBase + 1n, GAS.perItem, GAS.priceWei, GAS.musdtPerEth),
+      ).to.be.revertedWithCustomError(escrow, "InvalidInput");
+      await expect(
+        escrow.connect(admin).setGasParams(GAS.base, maxPerItem + 1n, GAS.priceWei, GAS.musdtPerEth),
+      ).to.be.revertedWithCustomError(escrow, "InvalidInput");
+      await expect(
+        escrow.connect(admin).setGasParams(GAS.base, GAS.perItem, maxPrice + 1n, GAS.musdtPerEth),
+      ).to.be.revertedWithCustomError(escrow, "InvalidInput");
+      await expect(
+        escrow.connect(admin).setGasParams(GAS.base, GAS.perItem, GAS.priceWei, maxRate + 1n),
+      ).to.be.revertedWithCustomError(escrow, "InvalidInput");
+      await expect(
+        escrow.connect(admin).setGasParams(0n, GAS.perItem, GAS.priceWei, GAS.musdtPerEth),
+      ).to.be.revertedWithCustomError(escrow, "InvalidInput");
+    });
+
+    it("operatorShippedDelay melindungi order Shipped dari operator sebelum jeda berlalu, tanpa menghalangi buyer/seller/admin", async function () {
+      const { escrow, admin, buyer, seller, operator, orderId } = await loadFixture(shippedFixture);
+      await expect(escrow.connect(admin).setOperatorDelay(DAY))
+        .to.emit(escrow, "OperatorDelayUpdated")
+        .withArgs(DAY);
+
+      // operator ditolak sebelum 1 hari berlalu
+      await expect(escrow.connect(operator).release(orderId)).to.be.revertedWithCustomError(
+        escrow,
+        "DeadlineNotPassed",
+      );
+      await expect(escrow.connect(operator).refund(orderId)).to.be.revertedWithCustomError(
+        escrow,
+        "DeadlineNotPassed",
+      );
+
+      // lewat 1 hari -> operator diperbolehkan
+      await time.increase(DAY);
+      await expect(escrow.connect(operator).release(orderId)).to.emit(escrow, "Released");
+
+      // order kedua: admin tetap bisa refund segera walau delay aktif
+      const ctx2 = await loadFixture(shippedFixture);
+      await ctx2.escrow.connect(ctx2.admin).setOperatorDelay(DAY);
+      await expect(ctx2.escrow.connect(ctx2.admin).refund(ctx2.orderId)).to.emit(ctx2.escrow, "Refunded");
+
+      // order ketiga: buyer tetap bisa release segera walau delay aktif
+      const ctx3 = await loadFixture(shippedFixture);
+      await ctx3.escrow.connect(ctx3.admin).setOperatorDelay(DAY);
+      await expect(ctx3.escrow.connect(ctx3.buyer).release(ctx3.orderId)).to.emit(ctx3.escrow, "Released");
+
+      // order keempat: seller tetap bisa refund (konfirmasi retur) segera walau delay aktif
+      const ctx4 = await loadFixture(shippedFixture);
+      await ctx4.escrow.connect(ctx4.admin).setOperatorDelay(DAY);
+      await expect(ctx4.escrow.connect(ctx4.seller).refund(ctx4.orderId)).to.emit(ctx4.escrow, "Refunded");
+    });
+
+    it("isValidAcceptance mengembalikan false saat status bukan Shipped", async function () {
+      const ctx = await loadFixture(fundedFixture);
+      const { escrow, buyer, seller, orderId } = ctx;
+      const sig = await signAcceptance(escrow, buyer, orderId);
+
+      // Funded -> false
+      expect(await escrow.isValidAcceptance(orderId, sig)).to.equal(false);
+
+      // Shipped -> true
+      await ship(ctx);
+      expect(await escrow.isValidAcceptance(orderId, sig)).to.equal(true);
+
+      // Completed -> false
+      await escrow.connect(seller).releaseWithAcceptance(orderId, sig);
+      expect(await escrow.isValidAcceptance(orderId, sig)).to.equal(false);
+    });
+
+    it("orders(orderId) dan getOrder(orderId) memiliki 10 field identik (kompatibilitas Nethereum)", async function () {
+      const { escrow, orderId } = await loadFixture(shippedFixture);
+      const tuple = await escrow.orders(orderId);
+      const struct = await escrow.getOrder(orderId);
+
+      expect(tuple.buyer).to.equal(struct.buyer);
+      expect(tuple.seller).to.equal(struct.seller);
+      expect(tuple.itemsTotal).to.equal(struct.itemsTotal);
+      expect(tuple.shippingFee).to.equal(struct.shippingFee);
+      expect(tuple.gasFee).to.equal(struct.gasFee);
+      expect(tuple.itemCount).to.equal(struct.itemCount);
+      expect(tuple.fundedAt).to.equal(struct.fundedAt);
+      expect(tuple.shipDeadline).to.equal(struct.shipDeadline);
+      expect(tuple.shippedAt).to.equal(struct.shippedAt);
+      expect(tuple.status).to.equal(struct.status);
+    });
+
+    it("memblokir serangan same-function & cross-function re-entrancy via ReentrancyGuardTransient", async function () {
+      const [admin, buyer, seller, operator] = await ethers.getSigners();
+      const reentrantToken = await ethers.deployContract("MockReentrantUSDT");
+      const escrow = await ethers.deployContract("ChainShopEscrow", [
+        await reentrantToken.getAddress(),
+        admin.address,
+        operator.address,
+        GAS.base,
+        GAS.perItem,
+        GAS.priceWei,
+        GAS.musdtPerEth,
+      ]);
+
+      await reentrantToken.mint(buyer.address, START);
+      await reentrantToken.connect(buyer).approve(await escrow.getAddress(), ethers.MaxUint256);
+
+      const gasFee = await escrow.quoteGasFee(ITEMS.length);
+      const reentrancySelector = escrow.interface.getError("ReentrancyGuardReentrantCall").selector;
+
+      // 1. Re-entrancy saat deposit (callback transferFrom mencoba deposit order kedua)
+      const id1 = oid("reent-1");
+      const id2 = oid("reent-2");
+      const depositAttack = escrow.interface.encodeFunctionData("deposit", [
+        id2,
+        seller.address,
+        ITEMS_TOTAL,
+        SHIPPING,
+        ITEMS.length,
+        gasFee,
+      ]);
+      await reentrantToken.armAttack(await escrow.getAddress(), depositAttack, false, true);
+      await escrow.connect(buyer).deposit(id1, seller.address, ITEMS_TOTAL, SHIPPING, ITEMS.length, gasFee);
+      expect(await reentrantToken.lastAttackSucceeded()).to.equal(false);
+      expect(await reentrantToken.lastAttackReturnData()).to.equal(reentrancySelector);
+      expect((await escrow.getOrder(id2)).status).to.equal(Status.None);
+
+      // 2. Cross-function re-entrancy saat release (callback transfer mencoba refund order yang sama)
+      await escrow.connect(seller).markShipped(id1, "INV-R1", ITEMS, "JNE", "RESI-R1");
+      const refundAttack = escrow.interface.encodeFunctionData("refund", [id1]);
+      await reentrantToken.armAttack(await escrow.getAddress(), refundAttack, true, false);
+      await escrow.connect(buyer).release(id1);
+      expect(await reentrantToken.lastAttackSucceeded()).to.equal(false);
+      expect(await reentrantToken.lastAttackReturnData()).to.equal(reentrancySelector);
+      expect((await escrow.getOrder(id1)).status).to.equal(Status.Completed);
+      expect(await reentrantToken.balanceOf(await escrow.getAddress())).to.equal(0n);
+
+      // 3. Cross-function re-entrancy saat refund (callback transfer ke buyer mencoba release order lain / sama)
+      const id3 = oid("reent-3");
+      await escrow.connect(buyer).deposit(id3, seller.address, ITEMS_TOTAL, SHIPPING, ITEMS.length, gasFee);
+      await escrow.connect(seller).markShipped(id3, "INV-R3", ITEMS, "JNE", "RESI-R3");
+      const releaseAttack = escrow.interface.encodeFunctionData("release", [id3]);
+      await reentrantToken.armAttack(await escrow.getAddress(), releaseAttack, true, false);
+      await escrow.connect(seller).refund(id3);
+      expect(await reentrantToken.lastAttackSucceeded()).to.equal(false);
+      expect(await reentrantToken.lastAttackReturnData()).to.equal(reentrancySelector);
+      expect((await escrow.getOrder(id3)).status).to.equal(Status.Refunded);
+      expect(await reentrantToken.balanceOf(await escrow.getAddress())).to.equal(0n);
     });
   });
 
